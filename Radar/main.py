@@ -4,16 +4,19 @@ import network
 import espnow
 from machine import UART, Pin
 
-ROOM_NAME    = "SPALNYA"
-ESPNOW_CH    = 11
+ROOM_NAME       = "BEDROOM"
+ESPNOW_CH       = 11
 
-DEMO_MODE    = True
-PIN_RADAR_RX = 6
-PIN_RADAR_TX = 7
-RADAR_BAUD   = 256000
+SIM_ONLY_MODE   = False
+DEMO_MODE       = True
+PIN_RADAR_RX    = 6
+PIN_RADAR_TX    = 7
+RADAR_BAUD      = 256000
 
-PIN_BTN_BOOT = 9
-PIN_LED      = 8
+USE_EXT_SIM_BTN = False
+PIN_BTN_SIM     = 4
+PIN_BTN_BOOT    = 9
+PIN_LED         = 8
 
 BED_ZONE_ENABLED = False
 BED_ZONE_MIN_CM  = 30
@@ -43,8 +46,8 @@ IMPACT_CALM_AVG_MAX    = 45
 IMPACT_DELTA_ENERGY    = 30
 IMPACT_DIST_JUMP_CM    = 25
 MOTION_ACTIVE_THRESH   = 30
-IMMOBILITY_MOV_MAX     = 35
-RECOVERY_ACCUM_MS      = 1200
+IMMOBILITY_MOV_MAX     = 45
+RECOVERY_ACCUM_MS      = 1500
 IMMOBILITY_MAX_WAIT_MS = 15000
 LOST_TARGET_CANCEL_MS  = 3000
 EMPTY_DEBOUNCE_MS      = 2000
@@ -69,12 +72,25 @@ ST_NAMES = {
     ST_EMERGENCY:        "EMERGENCY",
 }
 
+try:
+    network.WLAN(network.AP_IF).active(False)
+except Exception:
+    pass
+
 sta = network.WLAN(network.STA_IF)
 sta.active(True)
+utime.sleep_ms(100)
 sta.disconnect()
+utime.sleep_ms(100)
 sta.config(channel=ESPNOW_CH)
 try:
-    sta.config(txpower=11)
+    sta.config(txpower=8.5)
+except Exception:
+    try:
+        sta.config(txpower=8)
+    except Exception:
+        pass
+try:
     sta.config(pm=sta.PM_NONE)
 except Exception:
     pass
@@ -97,10 +113,9 @@ def ensure_peer(mac_bytes):
 ensure_peer(BROADCAST_MAC)
 
 my_mac = ":".join("{:02X}".format(b) for b in sta.config("mac"))
-print("Радар [{}] MAC: {} | Праща САМО PRE_ALARM и EMERGENCY (Канал {})".format(
-    ROOM_NAME, my_mac, ESPNOW_CH))
+print("RADAR [{}] CH:{} MAC:{}".format(ROOM_NAME, sta.config("channel"), my_mac))
 
-def send_espnow_event(state_name, dist_cm, mov_e, still_e, reason=""):
+def send_espnow_event(state_name, dist_cm, mov_e, still_e, reason="", rem_sec=None):
     pkt = {
         "room": ROOM_NAME,
         "st": state_name,
@@ -109,17 +124,23 @@ def send_espnow_event(state_name, dist_cm, mov_e, still_e, reason=""):
         "still": int(still_e),
         "reason": reason
     }
-    target = hub_mac if hub_mac is not None else BROADCAST_MAC
-    try:
-        e.send(target, ujson.dumps(pkt))
-    except Exception:
+    if rem_sec is not None:
+        pkt["rem_sec"] = int(rem_sec)
+    raw = ujson.dumps(pkt)
+    if hub_mac is not None:
         try:
-            e.send(BROADCAST_MAC, ujson.dumps(pkt))
-        except Exception as ex:
-            print("[ESP-NOW ERR]", ex)
+            if e.send(hub_mac, raw):
+                return
+        except Exception:
+            pass
+    try:
+        e.send(BROADCAST_MAC, raw)
+    except Exception as ex:
+        print("[ESP-NOW ERR]", ex)
 
 led      = Pin(PIN_LED, Pin.OUT, value=1)
 btn_boot = Pin(PIN_BTN_BOOT, Pin.IN, Pin.PULL_UP)
+btn_sim  = Pin(PIN_BTN_SIM, Pin.IN, Pin.PULL_UP) if USE_EXT_SIM_BTN else None
 uart     = UART(1, baudrate=RADAR_BAUD, tx=PIN_RADAR_TX, rx=PIN_RADAR_RX, rxbuf=1024)
 
 def set_led(on):
@@ -189,7 +210,7 @@ def ld2410_configure(max_gate, unmanned_sec):
             break
         utime.sleep_ms(100)
     if not ok:
-        print("[WARN] Радарът не отговори на конфигурация!")
+        print("[WARN] Radar did not respond!")
         return False
 
     cfg = bytearray([
@@ -249,10 +270,11 @@ def get_eff_dist(d):
     return 0
 
 utime.sleep_ms(350)
-ld2410_configure(RADAR_MAX_GATE, 3)
+if not SIM_ONLY_MODE:
+    ld2410_configure(RADAR_MAX_GATE, 3)
 
 rx_buf = bytearray()
-state = ST_CALIBRATION
+state = ST_EMPTY if SIM_ONLY_MODE else ST_CALIBRATION
 prev_sent_state = -1
 noise_mov = 12
 noise_still = 18
@@ -277,16 +299,23 @@ impact_time_ms = 0
 check_enter_ms = 0
 immobility_start_ms = 0
 recovery_accum_ms = 0
+still_streak_ms = 0
 last_loop_frame_ms = utime.ticks_ms()
 lost_target_start_ms = 0
 pre_alarm_start_ms = 0
 last_log_ms = 0
-last_tx_ms = 0
 alarm_reason = ""
+
+last_settle_sec = -1
+last_immob_sec = -1
+last_pre_sec = -1
 
 pending_reset = False
 btn_prev = False
 btn_down_ms = 0
+btn_long_fired = False
+sim_down_ms = 0
+sim_handled = False
 
 while True:
     now_ms = utime.ticks_ms()
@@ -294,6 +323,7 @@ while True:
     while e.any():
         host, msg = e.irecv(0)
         if msg:
+            print("[ESP-NOW RX]", msg)
             try:
                 cmd_pkt = ujson.loads(msg)
                 if cmd_pkt.get("cmd") == "RESET":
@@ -313,24 +343,85 @@ while True:
         no_target_since_ms = 0
         lost_target_start_ms = 0
         recovery_accum_ms = 0
+        still_streak_ms = 0
+        last_settle_sec = -1
+        last_immob_sec = -1
+        last_pre_sec = -1
         ema_mov = float(last_mov_e)
-        prev_sent_state = -1
+        prev_sent_state = state
         send_espnow_event("RESET_OK", last_eff_dist, last_mov_e, last_still_e, "RESET_OK")
-        print(">>> [ESP-NOW RX] Получен RESET! Продължавам нормална работа ({}). <<<".format(ST_NAMES[state]))
+        print("[RESET] Normal operation ({})".format(ST_NAMES[state]))
+
+    trigger_btn = False
+
+    if btn_sim is not None:
+        s_now = (btn_sim.value() == 0)
+        if s_now:
+            if sim_down_ms == 0:
+                sim_down_ms = now_ms
+            elif (not sim_handled) and utime.ticks_diff(now_ms, sim_down_ms) >= 40:
+                sim_handled = True
+                trigger_btn = True
+        else:
+            sim_down_ms = 0
+            sim_handled = False
 
     b_now = (btn_boot.value() == 0)
     if b_now and not btn_prev:
         btn_down_ms = now_ms
+        btn_long_fired = False
     elif b_now and btn_prev:
-        if utime.ticks_diff(now_ms, btn_down_ms) >= 2500 and state != ST_CALIBRATION:
+        if (not SIM_ONLY_MODE) and (not btn_long_fired) and utime.ticks_diff(now_ms, btn_down_ms) >= 2500 and state != ST_CALIBRATION:
+            btn_long_fired = True
             state = ST_CALIBRATION
             calib_start_ms = now_ms
             calib_peak_mov = 0
             calib_peak_still = 0
             last_calib_sec = -1
             alarm_reason = ""
-            print(">>> Стартирана рекалибрация <<<")
+            prev_sent_state = -1
+            print("[CALIBRATION] Recalibrating...")
+    elif (not b_now) and btn_prev:
+        if (not btn_long_fired) and utime.ticks_diff(now_ms, btn_down_ms) >= 40:
+            trigger_btn = True
     btn_prev = b_now
+
+    if trigger_btn:
+        if state in (ST_PRE_ALARM, ST_EMERGENCY):
+            pending_reset = True
+        else:
+            alarm_reason = "SIMULATED FALL"
+            state = ST_PRE_ALARM
+            pre_alarm_start_ms = now_ms
+            last_pre_sec = -1
+            print("[SIM] Button pressed -> Simulating fall!")
+
+    if state == ST_PRE_ALARM:
+        rem_pre = (PRE_ALARM_DURATION_MS - utime.ticks_diff(now_ms, pre_alarm_start_ms) + 999) // 1000
+        if rem_pre < 0:
+            rem_pre = 0
+        if rem_pre != last_pre_sec and rem_pre > 0:
+            last_pre_sec = rem_pre
+            print("[PRE_ALARM] Siren in {}s...".format(rem_pre))
+        if state != prev_sent_state:
+            prev_sent_state = state
+            send_espnow_event("PRE_ALARM", last_eff_dist, last_mov_e, last_still_e, alarm_reason, rem_pre)
+        if utime.ticks_diff(now_ms, pre_alarm_start_ms) >= PRE_ALARM_DURATION_MS:
+            state = ST_EMERGENCY
+            print("[EMERGENCY -> HUB] {}".format(alarm_reason))
+
+    if state == ST_EMERGENCY:
+        if state != prev_sent_state:
+            prev_sent_state = state
+            send_espnow_event("EMERGENCY", last_eff_dist, last_mov_e, last_still_e, alarm_reason, 0)
+
+    if state not in (ST_PRE_ALARM, ST_EMERGENCY):
+        prev_sent_state = state
+
+    if SIM_ONLY_MODE:
+        update_led(state, now_ms)
+        utime.sleep_ms(20)
+        continue
 
     n = uart.any()
     if n:
@@ -379,7 +470,7 @@ while True:
             has_ema_dist = (eff_dist > 0)
             last_motion_ms = now_ms
             state = ST_ACTIVE if (target_present and (data["moving_energy"] > noise_mov or data["still_energy"] > noise_still)) else ST_EMPTY
-            print(">>> КАЛИБРАЦИЯ ГОТОВА:", ST_NAMES[state])
+            print("[READY]", ST_NAMES[state])
 
     elif state == ST_EMPTY:
         if target_present and (data["moving_energy"] > noise_mov or data["still_energy"] > noise_still):
@@ -422,11 +513,13 @@ while True:
             if impact_cond:
                 state = ST_IMPACT_DETECTED
                 impact_time_ms = now_ms
-                print("!!! [IMPACT] mov={} dist={}cm !!!".format(data["moving_energy"], eff_dist))
+                last_settle_sec = -1
+                print("[IMPACT] mov={} dist={}cm".format(data["moving_energy"], eff_dist))
             elif utime.ticks_diff(now_ms, last_motion_ms) >= SILENT_CRISIS_MS:
-                alarm_reason = "ТИХА КРИЗА"
+                alarm_reason = "SILENT CRISIS"
                 state = ST_PRE_ALARM
                 pre_alarm_start_ms = now_ms
+                last_pre_sec = -1
 
             ema_mov = ema_mov * 0.95 + data["moving_energy"] * 0.05
             if eff_dist > 0:
@@ -434,7 +527,12 @@ while True:
                 has_ema_dist = True
 
     elif state == ST_IMPACT_DETECTED:
-        if utime.ticks_diff(now_ms, impact_time_ms) >= IMPACT_SETTLE_MS:
+        elapsed_s = utime.ticks_diff(now_ms, impact_time_ms)
+        rem_settle = (IMPACT_SETTLE_MS - elapsed_s + 999) // 1000
+        if rem_settle != last_settle_sec and rem_settle > 0:
+            last_settle_sec = rem_settle
+            print("[IMPACT] Settling: {}s...".format(rem_settle))
+        if elapsed_s >= IMPACT_SETTLE_MS:
             if not target_present:
                 state = ST_EMPTY
             else:
@@ -442,7 +540,9 @@ while True:
                 check_enter_ms = now_ms
                 immobility_start_ms = now_ms
                 recovery_accum_ms = 0
+                still_streak_ms = 0
                 lost_target_start_ms = 0
+                last_immob_sec = -1
 
     elif state == ST_IMMOBILITY_CHECK:
         if not target_present:
@@ -454,41 +554,35 @@ while True:
             lost_target_start_ms = 0
             if data["moving_energy"] >= IMMOBILITY_MOV_MAX:
                 immobility_start_ms = now_ms
+                still_streak_ms = 0
                 recovery_accum_ms += dt_ms
                 if recovery_accum_ms >= RECOVERY_ACCUM_MS:
                     state = ST_ACTIVE
                     last_motion_ms = now_ms
                     ema_mov = float(data["moving_energy"])
-                    print("[RECOVERED] Човекът се раздвижи -> Отмяна!")
+                    print("[RECOVERED] Motion detected -> Cancelled!")
             else:
-                if utime.ticks_diff(now_ms, immobility_start_ms) >= IMMOBILITY_CONFIRM_MS:
-                    alarm_reason = "ПАДАНЕ + НЕПОДВИЖНОСТ"
+                still_streak_ms += dt_ms
+                if still_streak_ms >= 600:
+                    recovery_accum_ms = 0
+                elapsed_i = utime.ticks_diff(now_ms, immobility_start_ms)
+                rem_immob = (IMMOBILITY_CONFIRM_MS - elapsed_i + 999) // 1000
+                if rem_immob != last_immob_sec and rem_immob > 0:
+                    last_immob_sec = rem_immob
+                    print("[IMMOBILITY] Confirming fall in {}s...".format(rem_immob))
+                if elapsed_i >= IMMOBILITY_CONFIRM_MS:
+                    alarm_reason = "FALL + IMMOBILITY"
                     state = ST_PRE_ALARM
                     pre_alarm_start_ms = now_ms
+                    last_pre_sec = -1
             if state == ST_IMMOBILITY_CHECK and utime.ticks_diff(now_ms, check_enter_ms) >= IMMOBILITY_MAX_WAIT_MS:
                 state = ST_ACTIVE
                 last_motion_ms = now_ms
                 ema_mov = float(data["moving_energy"])
 
-    elif state == ST_PRE_ALARM:
-        if utime.ticks_diff(now_ms, pre_alarm_start_ms) >= PRE_ALARM_DURATION_MS:
-            state = ST_EMERGENCY
-            print("!!! [EMERGENCY -> КЪМ ХЪБА] {} !!!".format(alarm_reason))
-
-    elif state == ST_EMERGENCY:
-        pass
-
-    if state in (ST_PRE_ALARM, ST_EMERGENCY):
-        if state != prev_sent_state or utime.ticks_diff(now_ms, last_tx_ms) >= 1000:
-            prev_sent_state = state
-            last_tx_ms = now_ms
-            send_espnow_event(ST_NAMES[state], eff_dist, data["moving_energy"], data["still_energy"], alarm_reason)
-    else:
-        prev_sent_state = state
-
     update_led(state, now_ms)
 
-    if utime.ticks_diff(now_ms, last_log_ms) >= 1500 and state != ST_CALIBRATION:
+    if utime.ticks_diff(now_ms, last_log_ms) >= 1500 and state not in (ST_CALIBRATION, ST_IMPACT_DETECTED, ST_IMMOBILITY_CHECK, ST_PRE_ALARM):
         last_log_ms = now_ms
         print("[{} | {}] dist={}cm mov={} still={}".format(
             ROOM_NAME, ST_NAMES[state], eff_dist, data["moving_energy"], data["still_energy"]))
