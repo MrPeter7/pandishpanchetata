@@ -2,15 +2,15 @@ import utime
 import ujson
 import network
 import espnow
-from machine import Pin
+from machine import Pin, PWM
 
 # ==============================================================================
-# НАСТРОЙКИ НА ХЪБА (ПРИЕМНИК ПО ESP-NOW)
+# НАСТРОЙКИ НА ХЪБА (ПАСИВЕН БЪЗАР + БУТОН)
 # ==============================================================================
-ESPNOW_CH    = 11      # Същият канал като Сателита!
+ESPNOW_CH    = 11
 
-PIN_BUZZER   = 3       # Активен зумер на Хъба (опционално)
-PIN_BTN_EXT  = 4       # Външен бутон за отмяна/RESET (опционално)
+PIN_BUZZER   = 3       # Пасивен бъзар (SIG/+ към GPIO3, - към GND)
+PIN_BTN_EXT  = 4       # Външен бутон (между GPIO4 и GND)
 PIN_BTN_BOOT = 9       # Вграден BOOT бутон на SuperMini
 PIN_LED      = 8       # Вграден LED (Active LOW)
 
@@ -29,30 +29,71 @@ except Exception:
 e = espnow.ESPNow()
 e.active(True)
 BROADCAST_MAC = b"\xff\xff\xff\xff\xff\xff"
-try:
-    e.add_peer(BROADCAST_MAC)
-except OSError as err:
-    if err.args[0] != -12395:  # -12395 = вече е добавен (ESP_ERR_ESPNOW_EXIST)
-        raise
-try:
-    e.mod_peer(BROADCAST_MAC, channel=0)
-except Exception:
-    pass
+
+def ensure_peer(mac_bytes):
+    try:
+        e.add_peer(mac_bytes)
+    except OSError:
+        pass
+    try:
+        e.mod_peer(mac_bytes, channel=0)
+    except Exception:
+        pass
+
+ensure_peer(BROADCAST_MAC)
+known_peers = set()
 
 my_mac = ":".join("{:02X}".format(b) for b in sta.config("mac"))
 print("==================================================")
-print(" ХЪБ-ПРИЕМНИК (ESP-NOW Канал {})".format(ESPNOW_CH))
+print(" ГЛАВНО ESP (ХЪБ) | Пасивен бъзар | Канал {}".format(ESPNOW_CH))
 print(" Моят MAC: {}".format(my_mac))
-print(" Чакам данни от Сателита... (Натисни BOOT за отдалечен RESET)")
+print(" Чакам PRE_ALARM / EMERGENCY от радара...")
 print("==================================================")
 
 # ==============================================================================
-# ПЕРИФЕРИЯ
+# ПЕРИФЕРИЯ И PWM ДРАЙВЕР ЗА ПАСИВЕН БЪЗАР
 # ==============================================================================
-buzzer   = Pin(PIN_BUZZER, Pin.OUT, value=0)
-led      = Pin(PIN_LED, Pin.OUT, value=1)
-btn_ext  = Pin(PIN_BTN_EXT, Pin.IN, Pin.PULL_UP)
-btn_boot = Pin(PIN_BTN_BOOT, Pin.IN, Pin.PULL_UP)
+buzzer_pwm = PWM(Pin(PIN_BUZZER))
+led        = Pin(PIN_LED, Pin.OUT, value=1)
+btn_ext    = Pin(PIN_BTN_EXT, Pin.IN, Pin.PULL_UP)
+btn_boot   = Pin(PIN_BTN_BOOT, Pin.IN, Pin.PULL_UP)
+
+last_pwm_freq = 0
+last_pwm_on   = False
+
+def buzzer_off():
+    global last_pwm_on
+    if last_pwm_on:
+        try:
+            buzzer_pwm.duty_u16(0)
+        except AttributeError:
+            buzzer_pwm.duty(0)
+        last_pwm_on = False
+
+def buzzer_tone(freq_hz):
+    global last_pwm_freq, last_pwm_on
+    if freq_hz != last_pwm_freq:
+        buzzer_pwm.freq(freq_hz)
+        last_pwm_freq = freq_hz
+    if not last_pwm_on:
+        try:
+            buzzer_pwm.duty_u16(32768)  # 50% за максимална сила на пасивния бъзар
+        except AttributeError:
+            buzzer_pwm.duty(512)
+        last_pwm_on = True
+
+def play_confirm_beep():
+    buzzer_tone(1800)
+    utime.sleep_ms(50)
+    buzzer_tone(2600)
+    utime.sleep_ms(70)
+    buzzer_off()
+
+# Изключваме при старт
+try:
+    buzzer_pwm.duty_u16(0)
+except AttributeError:
+    buzzer_pwm.duty(0)
 
 def set_led(on):
     led.value(0 if on else 1)
@@ -63,94 +104,103 @@ def btn_pressed():
 def mac_str(mac_bytes):
     return ":".join("{:02X}".format(b) for b in mac_bytes)
 
-# Състояние на отдалечените стаи
+# ==============================================================================
+# ГЛАВЕН ЦИКЪЛ
+# ==============================================================================
 rooms = {}
-btn_prev = False
+ignore_alarms_until = {}
 btn_down_ms = 0
-last_hb_log = utime.ticks_ms()
+btn_handled = False
 
 while True:
     now_ms = utime.ticks_ms()
 
-    # 1) Бутон на Хъба -> праща команда RESET по ESP-NOW към Сателита
+    # 1) Натискане на бутона -> веднага спира сирената и връща другото ESP в нормална работа
     b_now = btn_pressed()
-    if b_now and not btn_prev:
-        btn_down_ms = now_ms
-    elif (not b_now) and btn_prev:
-        if utime.ticks_diff(now_ms, btn_down_ms) >= 40:
-            try:
-                e.send(BROADCAST_MAC, ujson.dumps({"cmd": "RESET"}))
-                print(">>> [ESP-NOW TX] Изпратен отдалечен RESET към Сателита! <<<")
-            except Exception as ex:
-                print("[TX ERR]", ex)
-    btn_prev = b_now
+    if b_now:
+        if btn_down_ms == 0:
+            btn_down_ms = now_ms
+        elif (not btn_handled) and utime.ticks_diff(now_ms, btn_down_ms) >= 40:
+            btn_handled = True
 
-    # 2) Четене на всички пристигнали ESP-NOW пакети
+            for rname in rooms:
+                rooms[rname]["st"] = "OK"
+                rooms[rname]["reason"] = ""
+                ignore_alarms_until[rname] = utime.ticks_add(now_ms, 2500)
+
+            payload = ujson.dumps({"cmd": "RESET"})
+            targets = list(known_peers) if known_peers else [BROADCAST_MAC]
+
+            for _ in range(3):
+                for t_mac in targets:
+                    try:
+                        e.send(t_mac, payload)
+                    except Exception:
+                        pass
+                utime.sleep_ms(25)
+
+            play_confirm_beep()
+            print(">>> [RESET] Бутонът е натиснат! Пратих команда към радара да продължи нормално. <<<")
+    else:
+        btn_down_ms = 0
+        btn_handled = False
+
+    # 2) Приемане на сигнали от радара (само PRE_ALARM, EMERGENCY или RESET_OK)
     while e.any():
         host, msg = e.irecv(0)
-        if msg:
-            rssi = 0
-            try:
-                rssi = e.peers_table.get(host, [0, 0])[0]
-            except Exception:
-                pass
+        if not msg:
+            continue
 
-            try:
-                pkt = ujson.loads(msg)
-                room = pkt.get("room", "UNKNOWN")
-                st   = pkt.get("st", "?")
-                dist = pkt.get("dist", 0)
-                mov  = pkt.get("mov", 0)
-                still = pkt.get("still", 0)
-                reason = pkt.get("reason", "")
+        if host and host not in known_peers:
+            ensure_peer(host)
+            known_peers.add(host)
 
-                rooms[room] = {
-                    "st": st,
-                    "mac": mac_str(host),
-                    "rssi": rssi,
-                    "last_seen": now_ms,
-                    "reason": reason
-                }
+        try:
+            pkt    = ujson.loads(msg)
+            room   = pkt.get("room", "UNKNOWN")
+            st     = pkt.get("st", "?")
+            dist   = pkt.get("dist", 0)
+            still  = pkt.get("still", 0)
+            reason = pkt.get("reason", "")
 
-                if st == "EMERGENCY":
-                    print("🚨 [ALARM от {} | RSSI={}dBm] ТРЕВОГА: {}! (dist={}cm still={})".format(
-                        room, rssi, reason, dist, still))
-                    # ТУК по-късно ще пращаме по UART (GPIO21->GPIO20) към C3-2 за SMS!
-                elif st == "PRE_ALARM":
-                    print("⚠️ [PRE_ALARM от {} | RSSI={}dBm] {}".format(room, rssi, reason))
+            if st == "RESET_OK":
+                rooms[room] = {"st": "OK", "reason": ""}
+                print("✅ [{}] Продължава да работи нормално!".format(room))
+                continue
+
+            # Игнориране на закъснели пакети веднага след натискане на бутона
+            ign_until = ignore_alarms_until.get(room, 0)
+            if st in ("PRE_ALARM", "EMERGENCY") and ign_until != 0:
+                if utime.ticks_diff(ign_until, now_ms) > 0:
+                    continue
                 else:
-                    print("[RX {} | {} | RSSI={}dBm] st={} dist={}cm mov={} still={}".format(
-                        room, mac_str(host), rssi, st, dist, mov, still))
+                    ignore_alarms_until[room] = 0
 
-            except Exception:
-                print("[RX RAW от {}]: {}".format(mac_str(host), msg))
+            prev_st = rooms.get(room, {}).get("st", "")
+            rooms[room] = {"st": st, "reason": reason}
 
-    # 3) Обща аларма на Хъба (ако някоя стая е в PRE_ALARM или EMERGENCY)
+            if st == "PRE_ALARM" and prev_st != "PRE_ALARM":
+                print("⚠️ [PRE_ALARM от {}] {} (изчаквам потвърждение...)".format(room, reason))
+            elif st == "EMERGENCY" and prev_st != "EMERGENCY":
+                print("🚨 [EMERGENCY от {}] ТРЕВОГА: {}! (dist={}cm still={})".format(
+                    room, reason, dist, still))
+
+        except Exception:
+            print("[RX RAW от {}]: {}".format(mac_str(host), msg))
+
+    # 3) Пасивният бъзар СВИРИ САМО ПРИ EMERGENCY!
     any_emergency = any(r["st"] == "EMERGENCY" for r in rooms.values())
     any_pre_alarm = any(r["st"] == "PRE_ALARM" for r in rooms.values())
-    any_active    = any(r["st"] in ("ACTIVE", "BED_ZONE", "IMPACT_DETECTED", "IMMOBILITY_CHECK") for r in rooms.values())
 
     if any_emergency:
-        urgent = (now_ms % 400) < 300
-        buzzer.value(1 if urgent else 0)
+        tone = 2500 if ((now_ms // 200) % 2) == 0 else 3200
+        buzzer_tone(tone)
         set_led(True)
     elif any_pre_alarm:
-        pulse = (now_ms % 500) < 200
-        buzzer.value(1 if pulse else 0)
-        set_led(pulse)
-    elif any_active:
-        buzzer.value(0)
-        set_led(((now_ms // 1000) % 2) == 0)
+        buzzer_off()
+        set_led(((now_ms // 250) % 2) == 0)
     else:
-        buzzer.value(0)
+        buzzer_off()
         set_led(False)
-
-    # Проверка ако Сателитът е изгубил връзка (>10 сек без сигнал)
-    if utime.ticks_diff(now_ms, last_hb_log) >= 5000:
-        last_hb_log = now_ms
-        for rname, info in rooms.items():
-            age_s = utime.ticks_diff(now_ms, info["last_seen"]) // 1000
-            if age_s > 10:
-                print("[WARN] Сателит {} не отговаря от {} сек!".format(rname, age_s))
 
     utime.sleep_ms(20)

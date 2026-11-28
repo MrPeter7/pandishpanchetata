@@ -4,20 +4,16 @@ import network
 import espnow
 from machine import UART, Pin
 
-
-# НАСТРОЙКИ НА САТЕЛИТА
-ROOM_NAME    = "BANYA"     # Име на стаята ("BANYA", "SPALNYA", ...)
-ESPNOW_CH    = 11          # Фиксиран канал 11 по плана
+ROOM_NAME    = "SPALNYA"
+ESPNOW_CH    = 11
 
 DEMO_MODE    = True
-PIN_RADAR_RX = 6           # Към TX на HLK-LD2410C
-PIN_RADAR_TX = 7           # Към RX на HLK-LD2410C
+PIN_RADAR_RX = 6
+PIN_RADAR_TX = 7
 RADAR_BAUD   = 256000
 
-PIN_BUZZER   = 3
-PIN_BTN_EXT  = 4
 PIN_BTN_BOOT = 9
-PIN_LED      = 8           # Active LOW
+PIN_LED      = 8
 
 BED_ZONE_ENABLED = False
 BED_ZONE_MIN_CM  = 30
@@ -42,6 +38,7 @@ else:
     SILENT_CRISIS_MS       = 1800000
 
 IMPACT_ABS_ENERGY      = 78
+IMPACT_SPIKE_FORCE     = 88
 IMPACT_CALM_AVG_MAX    = 45
 IMPACT_DELTA_ENERGY    = 30
 IMPACT_DIST_JUMP_CM    = 25
@@ -72,16 +69,12 @@ ST_NAMES = {
     ST_EMERGENCY:        "EMERGENCY",
 }
 
-
-# ESP-NOW ИНИЦИАЛИЗАЦИЯ (КАНАЛ 11)
 sta = network.WLAN(network.STA_IF)
 sta.active(True)
 sta.disconnect()
 sta.config(channel=ESPNOW_CH)
-
-# Ако има загуба на пакети при някои клонинги SuperMini, махни '#' на долния ред:
-sta.config(txpower=11)
 try:
+    sta.config(txpower=11)
     sta.config(pm=sta.PM_NONE)
 except Exception:
     pass
@@ -89,18 +82,23 @@ except Exception:
 e = espnow.ESPNow()
 e.active(True)
 BROADCAST_MAC = b"\xff\xff\xff\xff\xff\xff"
-try:
-    e.add_peer(BROADCAST_MAC)
-except OSError as err:
-    if err.args[0] != -12395:  # -12395 = вече е добавен (ESP_ERR_ESPNOW_EXIST)
-        raise
-try:
-    e.mod_peer(BROADCAST_MAC, channel=0)
-except Exception:
-    pass
+hub_mac = None
+
+def ensure_peer(mac_bytes):
+    try:
+        e.add_peer(mac_bytes)
+    except OSError:
+        pass
+    try:
+        e.mod_peer(mac_bytes, channel=0)
+    except Exception:
+        pass
+
+ensure_peer(BROADCAST_MAC)
 
 my_mac = ":".join("{:02X}".format(b) for b in sta.config("mac"))
-print("Сателит [{}] MAC: {} | ESP-NOW Канал: {}".format(ROOM_NAME, my_mac, ESPNOW_CH))
+print("Радар [{}] MAC: {} | Праща САМО PRE_ALARM и EMERGENCY (Канал {})".format(
+    ROOM_NAME, my_mac, ESPNOW_CH))
 
 def send_espnow_event(state_name, dist_cm, mov_e, still_e, reason=""):
     pkt = {
@@ -111,50 +109,33 @@ def send_espnow_event(state_name, dist_cm, mov_e, still_e, reason=""):
         "still": int(still_e),
         "reason": reason
     }
+    target = hub_mac if hub_mac is not None else BROADCAST_MAC
     try:
-        e.send(BROADCAST_MAC, ujson.dumps(pkt))
-    except Exception as ex:
-        print("[ESP-NOW ERR]", ex)
+        e.send(target, ujson.dumps(pkt))
+    except Exception:
+        try:
+            e.send(BROADCAST_MAC, ujson.dumps(pkt))
+        except Exception as ex:
+            print("[ESP-NOW ERR]", ex)
 
-
-# ПЕРИФЕРИЯ И UART
-buzzer   = Pin(PIN_BUZZER, Pin.OUT, value=0)
 led      = Pin(PIN_LED, Pin.OUT, value=1)
-btn_ext  = Pin(PIN_BTN_EXT, Pin.IN, Pin.PULL_UP)
 btn_boot = Pin(PIN_BTN_BOOT, Pin.IN, Pin.PULL_UP)
-
-uart = UART(1, baudrate=RADAR_BAUD, tx=PIN_RADAR_TX, rx=PIN_RADAR_RX, rxbuf=1024)
+uart     = UART(1, baudrate=RADAR_BAUD, tx=PIN_RADAR_TX, rx=PIN_RADAR_RX, rxbuf=1024)
 
 def set_led(on):
     led.value(0 if on else 1)
 
-def btn_pressed():
-    return (btn_ext.value() == 0) or (btn_boot.value() == 0)
-
-def update_outputs(state, now_ms):
+def update_led(state, now_ms):
     if state == ST_CALIBRATION:
-        buzzer.value(0)
         set_led(((now_ms // 150) % 2) == 0)
-    elif state == ST_PRE_ALARM:
-        pulse = (now_ms % 500) < 200
-        buzzer.value(1 if pulse else 0)
-        set_led(pulse)
-    elif state == ST_EMERGENCY:
-        urgent = (now_ms % 400) < 300
-        buzzer.value(1 if urgent else 0)
-        set_led(True)
+    elif state in (ST_PRE_ALARM, ST_EMERGENCY):
+        set_led(((now_ms // 200) % 2) == 0)
     elif state in (ST_IMPACT_DETECTED, ST_IMMOBILITY_CHECK):
-        buzzer.value(0)
-        set_led(((now_ms // 250) % 2) == 0)
+        set_led(((now_ms // 350) % 2) == 0)
     elif state in (ST_ACTIVE, ST_BED_ZONE):
-        buzzer.value(0)
         set_led(((now_ms // 1000) % 2) == 0)
     else:
-        buzzer.value(0)
         set_led(False)
-
-
-# HLK-LD2410C ПРОТОКОЛ
 
 def ld2410_send_cmd(cmd_word, payload=b""):
     intra_len = 2 + len(payload)
@@ -208,7 +189,7 @@ def ld2410_configure(max_gate, unmanned_sec):
             break
         utime.sleep_ms(100)
     if not ok:
-        print("[WARN] Радарът не отговори!")
+        print("[WARN] Радарът не отговори на конфигурация!")
         return False
 
     cfg = bytearray([
@@ -267,9 +248,6 @@ def get_eff_dist(d):
         return d["still_dist"]
     return 0
 
- 
-# ГЛАВЕН ЦИКЪЛ
- 
 utime.sleep_ms(350)
 ld2410_configure(RADAR_MAX_GATE, 3)
 
@@ -288,6 +266,11 @@ ema_mov = 0.0
 ema_dist = 0.0
 has_ema_dist = False
 
+last_eff_dist = 0
+last_mov_e = 0
+last_still_e = 0
+last_target_present = False
+
 last_motion_ms = utime.ticks_ms()
 no_target_since_ms = 0
 impact_time_ms = 0
@@ -299,54 +282,56 @@ lost_target_start_ms = 0
 pre_alarm_start_ms = 0
 last_log_ms = 0
 last_tx_ms = 0
-last_frame_ms = utime.ticks_ms()
 alarm_reason = ""
 
+pending_reset = False
 btn_prev = False
 btn_down_ms = 0
-btn_long_fired = False
 
 while True:
     now_ms = utime.ticks_ms()
 
-    # Проверка за входящи ESP-NOW команди от Хъба (напр. отдалечен RESET)
-    remote_reset = False
     while e.any():
         host, msg = e.irecv(0)
         if msg:
             try:
                 cmd_pkt = ujson.loads(msg)
                 if cmd_pkt.get("cmd") == "RESET":
-                    remote_reset = True
-                    print("[ESP-NOW RX] Получен отдалечен RESET от Хъба!")
+                    pending_reset = True
+                    if host and hub_mac is None:
+                        hub_mac = host
+                        ensure_peer(hub_mac)
             except Exception:
                 pass
 
-    # Локален бутон
-    b_now = btn_pressed()
-    btn_click = False
-    btn_long = False
+    if pending_reset:
+        pending_reset = False
+        if state != ST_CALIBRATION:
+            state = ST_ACTIVE if last_target_present else ST_EMPTY
+        alarm_reason = ""
+        last_motion_ms = now_ms
+        no_target_since_ms = 0
+        lost_target_start_ms = 0
+        recovery_accum_ms = 0
+        ema_mov = float(last_mov_e)
+        prev_sent_state = -1
+        send_espnow_event("RESET_OK", last_eff_dist, last_mov_e, last_still_e, "RESET_OK")
+        print(">>> [ESP-NOW RX] Получен RESET! Продължавам нормална работа ({}). <<<".format(ST_NAMES[state]))
+
+    b_now = (btn_boot.value() == 0)
     if b_now and not btn_prev:
         btn_down_ms = now_ms
-        btn_long_fired = False
     elif b_now and btn_prev:
-        if not btn_long_fired and utime.ticks_diff(now_ms, btn_down_ms) >= 2500:
-            btn_long_fired = True
-            btn_long = True
-    elif not b_now and btn_prev:
-        if not btn_long_fired and utime.ticks_diff(now_ms, btn_down_ms) >= 40:
-            btn_click = True
+        if utime.ticks_diff(now_ms, btn_down_ms) >= 2500 and state != ST_CALIBRATION:
+            state = ST_CALIBRATION
+            calib_start_ms = now_ms
+            calib_peak_mov = 0
+            calib_peak_still = 0
+            last_calib_sec = -1
+            alarm_reason = ""
+            print(">>> Стартирана рекалибрация <<<")
     btn_prev = b_now
 
-    if btn_long:
-        state = ST_CALIBRATION
-        calib_start_ms = now_ms
-        calib_peak_mov = 0
-        calib_peak_still = 0
-        last_calib_sec = -1
-        alarm_reason = ""
-
-    # Четене от радара
     n = uart.any()
     if n:
         chunk = uart.read(n)
@@ -357,7 +342,7 @@ while True:
 
     data, rx_buf = parse_ld2410_stream(rx_buf)
     if data is None:
-        update_outputs(state, now_ms)
+        update_led(state, now_ms)
         utime.sleep_ms(20)
         continue
 
@@ -365,12 +350,16 @@ while True:
     if dt_ms < 0 or dt_ms > 500:
         dt_ms = 100
     last_loop_frame_ms = now_ms
-    last_frame_ms = now_ms
 
     eff_dist = get_eff_dist(data)
     in_range = (MIN_RANGE_CM <= eff_dist <= MAX_RANGE_CM)
     target_present = (data["target_state"] != 0) and in_range
     in_bed_zone = BED_ZONE_ENABLED and target_present and (BED_ZONE_MIN_CM <= eff_dist <= BED_ZONE_MAX_CM)
+
+    last_eff_dist = eff_dist
+    last_mov_e = data["moving_energy"]
+    last_still_e = data["still_energy"]
+    last_target_present = target_present
 
     if state == ST_CALIBRATION:
         elapsed = utime.ticks_diff(now_ms, calib_start_ms)
@@ -427,6 +416,8 @@ while True:
                     impact_cond = True
                 elif delta_mov >= IMPACT_DELTA_ENERGY and dist_jump >= IMPACT_DIST_JUMP_CM:
                     impact_cond = True
+                elif data["moving_energy"] >= IMPACT_SPIKE_FORCE and delta_mov >= 25:
+                    impact_cond = True
 
             if impact_cond:
                 state = ST_IMPACT_DETECTED
@@ -468,7 +459,7 @@ while True:
                     state = ST_ACTIVE
                     last_motion_ms = now_ms
                     ema_mov = float(data["moving_energy"])
-                    print("[RECOVERED] Отмяна!")
+                    print("[RECOVERED] Човекът се раздвижи -> Отмяна!")
             else:
                 if utime.ticks_diff(now_ms, immobility_start_ms) >= IMMOBILITY_CONFIRM_MS:
                     alarm_reason = "ПАДАНЕ + НЕПОДВИЖНОСТ"
@@ -480,36 +471,26 @@ while True:
                 ema_mov = float(data["moving_energy"])
 
     elif state == ST_PRE_ALARM:
-        if btn_click or remote_reset:
-            state = ST_ACTIVE if target_present else ST_EMPTY
-            alarm_reason = ""
-            last_motion_ms = now_ms
-            ema_mov = float(data["moving_energy"])
-            print(">>> [OK] Алармата е ОТМЕНЕНА!")
-        elif utime.ticks_diff(now_ms, pre_alarm_start_ms) >= PRE_ALARM_DURATION_MS:
+        if utime.ticks_diff(now_ms, pre_alarm_start_ms) >= PRE_ALARM_DURATION_MS:
             state = ST_EMERGENCY
-            print("!!! [EMERGENCY] {} !!!".format(alarm_reason))
+            print("!!! [EMERGENCY -> КЪМ ХЪБА] {} !!!".format(alarm_reason))
 
     elif state == ST_EMERGENCY:
-        if btn_click or remote_reset:
-            state = ST_ACTIVE if target_present else ST_EMPTY
-            alarm_reason = ""
-            last_motion_ms = now_ms
-            ema_mov = float(data["moving_energy"])
-            print(">>> [RESET] Аварията е нулирана!")
+        pass
 
-    # Изпращане по ESP-NOW: веднага при смяна на състояние или периодично
-    tx_interval = 1000 if state in (ST_PRE_ALARM, ST_EMERGENCY) else 2000
-    if state != prev_sent_state or utime.ticks_diff(now_ms, last_tx_ms) >= tx_interval:
+    if state in (ST_PRE_ALARM, ST_EMERGENCY):
+        if state != prev_sent_state or utime.ticks_diff(now_ms, last_tx_ms) >= 1000:
+            prev_sent_state = state
+            last_tx_ms = now_ms
+            send_espnow_event(ST_NAMES[state], eff_dist, data["moving_energy"], data["still_energy"], alarm_reason)
+    else:
         prev_sent_state = state
-        last_tx_ms = now_ms
-        send_espnow_event(ST_NAMES[state], eff_dist, data["moving_energy"], data["still_energy"], alarm_reason)
 
-    update_outputs(state, now_ms)
+    update_led(state, now_ms)
 
-    if utime.ticks_diff(now_ms, last_log_ms) >= 1000 and state != ST_CALIBRATION:
+    if utime.ticks_diff(now_ms, last_log_ms) >= 1500 and state != ST_CALIBRATION:
         last_log_ms = now_ms
-        print("[{} -> ESP-NOW] dist={}cm mov={} still={}".format(
-            ST_NAMES[state], eff_dist, data["moving_energy"], data["still_energy"]))
+        print("[{} | {}] dist={}cm mov={} still={}".format(
+            ROOM_NAME, ST_NAMES[state], eff_dist, data["moving_energy"], data["still_energy"]))
 
     utime.sleep_ms(20)
