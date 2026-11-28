@@ -4,9 +4,8 @@ import network
 import espnow
 from machine import UART, Pin
 
-# ==============================================================================
+
 # НАСТРОЙКИ НА САТЕЛИТА
-# ==============================================================================
 ROOM_NAME    = "BANYA"     # Име на стаята ("BANYA", "SPALNYA", ...)
 ESPNOW_CH    = 11          # Фиксиран канал 11 по плана
 
@@ -73,13 +72,13 @@ ST_NAMES = {
     ST_EMERGENCY:        "EMERGENCY",
 }
 
-# ==============================================================================
+
 # ESP-NOW ИНИЦИАЛИЗАЦИЯ (КАНАЛ 11)
-# ==============================================================================
 sta = network.WLAN(network.STA_IF)
 sta.active(True)
 sta.disconnect()
 sta.config(channel=ESPNOW_CH)
+
 # Ако има загуба на пакети при някои клонинги SuperMini, махни '#' на долния ред:
 sta.config(txpower=11)
 try:
@@ -117,9 +116,8 @@ def send_espnow_event(state_name, dist_cm, mov_e, still_e, reason=""):
     except Exception as ex:
         print("[ESP-NOW ERR]", ex)
 
-# ==============================================================================
+
 # ПЕРИФЕРИЯ И UART
-# ==============================================================================
 buzzer   = Pin(PIN_BUZZER, Pin.OUT, value=0)
 led      = Pin(PIN_LED, Pin.OUT, value=1)
 btn_ext  = Pin(PIN_BTN_EXT, Pin.IN, Pin.PULL_UP)
@@ -155,9 +153,9 @@ def update_outputs(state, now_ms):
         buzzer.value(0)
         set_led(False)
 
-# ==============================================================================
+
 # HLK-LD2410C ПРОТОКОЛ
-# ==============================================================================
+
 def ld2410_send_cmd(cmd_word, payload=b""):
     intra_len = 2 + len(payload)
     frame = bytearray(b"\xFD\xFC\xFB\xFA")
@@ -269,9 +267,9 @@ def get_eff_dist(d):
         return d["still_dist"]
     return 0
 
-# ==============================================================================
+ 
 # ГЛАВЕН ЦИКЪЛ
-# ==============================================================================
+ 
 utime.sleep_ms(350)
 ld2410_configure(RADAR_MAX_GATE, 3)
 
