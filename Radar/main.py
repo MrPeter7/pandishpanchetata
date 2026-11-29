@@ -1,17 +1,18 @@
 import utime
 import ujson
-import network
-import espnow
+import machine
 from machine import UART, Pin
 
 ROOM_NAME       = "BEDROOM"
-ESPNOW_CH       = 11
 
 SIM_ONLY_MODE   = False
 DEMO_MODE       = True
 PIN_RADAR_RX    = 6
 PIN_RADAR_TX    = 7
 RADAR_BAUD      = 256000
+
+PIN_LINK_TX     = 21
+PIN_LINK_RESET  = 20
 
 USE_EXT_SIM_BTN = False
 PIN_BTN_SIM     = 4
@@ -46,8 +47,8 @@ IMPACT_CALM_AVG_MAX    = 45
 IMPACT_DELTA_ENERGY    = 30
 IMPACT_DIST_JUMP_CM    = 25
 MOTION_ACTIVE_THRESH   = 30
-IMMOBILITY_MOV_MAX     = 45
-RECOVERY_ACCUM_MS      = 1500
+IMMOBILITY_MOV_MAX     = 62
+RECOVERY_ACCUM_MS      = 1200
 IMMOBILITY_MAX_WAIT_MS = 15000
 LOST_TARGET_CANCEL_MS  = 3000
 EMPTY_DEBOUNCE_MS      = 2000
@@ -72,50 +73,34 @@ ST_NAMES = {
     ST_EMERGENCY:        "EMERGENCY",
 }
 
-try:
-    network.WLAN(network.AP_IF).active(False)
-except Exception:
-    pass
+led         = Pin(PIN_LED, Pin.OUT, value=1)
+btn_boot    = Pin(PIN_BTN_BOOT, Pin.IN, Pin.PULL_UP)
+btn_sim     = Pin(PIN_BTN_SIM, Pin.IN, Pin.PULL_UP) if USE_EXT_SIM_BTN else None
+uart_tx_pin = Pin(PIN_LINK_TX, Pin.OUT, value=1)
+in_reset    = Pin(PIN_LINK_RESET, Pin.IN, Pin.PULL_DOWN)
+uart        = UART(1, baudrate=RADAR_BAUD, tx=PIN_RADAR_TX, rx=PIN_RADAR_RX, rxbuf=1024)
 
-sta = network.WLAN(network.STA_IF)
-sta.active(True)
-utime.sleep_ms(100)
-sta.disconnect()
-utime.sleep_ms(100)
-sta.config(channel=ESPNOW_CH)
-try:
-    sta.config(txpower=8.5)
-except Exception:
+def soft_uart_send_byte(b):
+    irq_state = machine.disable_irq()
     try:
-        sta.config(txpower=8)
-    except Exception:
-        pass
-try:
-    sta.config(pm=sta.PM_NONE)
-except Exception:
-    pass
+        t = utime.ticks_us()
+        uart_tx_pin.value(0)
+        t = utime.ticks_add(t, 104)
+        while utime.ticks_diff(t, utime.ticks_us()) > 0:
+            pass
+        for i in range(8):
+            uart_tx_pin.value((b >> i) & 1)
+            t = utime.ticks_add(t, 104)
+            while utime.ticks_diff(t, utime.ticks_us()) > 0:
+                pass
+        uart_tx_pin.value(1)
+        t = utime.ticks_add(t, 104)
+        while utime.ticks_diff(t, utime.ticks_us()) > 0:
+            pass
+    finally:
+        machine.enable_irq(irq_state)
 
-e = espnow.ESPNow()
-e.active(True)
-BROADCAST_MAC = b"\xff\xff\xff\xff\xff\xff"
-hub_mac = None
-
-def ensure_peer(mac_bytes):
-    try:
-        e.add_peer(mac_bytes)
-    except OSError:
-        pass
-    try:
-        e.mod_peer(mac_bytes, channel=0)
-    except Exception:
-        pass
-
-ensure_peer(BROADCAST_MAC)
-
-my_mac = ":".join("{:02X}".format(b) for b in sta.config("mac"))
-print("RADAR [{}] CH:{} MAC:{}".format(ROOM_NAME, sta.config("channel"), my_mac))
-
-def send_espnow_event(state_name, dist_cm, mov_e, still_e, reason="", rem_sec=None):
+def send_uart_event(state_name, dist_cm, mov_e, still_e, reason="", rem_sec=None, occupied=None):
     pkt = {
         "room": ROOM_NAME,
         "st": state_name,
@@ -126,22 +111,14 @@ def send_espnow_event(state_name, dist_cm, mov_e, still_e, reason="", rem_sec=No
     }
     if rem_sec is not None:
         pkt["rem_sec"] = int(rem_sec)
-    raw = ujson.dumps(pkt)
-    if hub_mac is not None:
-        try:
-            if e.send(hub_mac, raw):
-                return
-        except Exception:
-            pass
-    try:
-        e.send(BROADCAST_MAC, raw)
-    except Exception as ex:
-        print("[ESP-NOW ERR]", ex)
+    if occupied is not None:
+        pkt["occupied"] = bool(occupied)
+    line = (ujson.dumps(pkt) + "\n").encode("utf-8")
+    for b in line:
+        soft_uart_send_byte(b)
+        utime.sleep_us(200)
 
-led      = Pin(PIN_LED, Pin.OUT, value=1)
-btn_boot = Pin(PIN_BTN_BOOT, Pin.IN, Pin.PULL_UP)
-btn_sim  = Pin(PIN_BTN_SIM, Pin.IN, Pin.PULL_UP) if USE_EXT_SIM_BTN else None
-uart     = UART(1, baudrate=RADAR_BAUD, tx=PIN_RADAR_TX, rx=PIN_RADAR_RX, rxbuf=1024)
+print("RADAR [{}] UART MODE (TX:GPIO21, RST:GPIO20)".format(ROOM_NAME))
 
 def set_led(on):
     led.value(0 if on else 1)
@@ -276,6 +253,7 @@ if not SIM_ONLY_MODE:
 rx_buf = bytearray()
 state = ST_EMPTY if SIM_ONLY_MODE else ST_CALIBRATION
 prev_sent_state = -1
+prev_occupied = None
 noise_mov = 12
 noise_still = 18
 
@@ -311,6 +289,8 @@ last_immob_sec = -1
 last_pre_sec = -1
 
 pending_reset = False
+reset_high_ms = 0
+reset_fired   = False
 btn_prev = False
 btn_down_ms = 0
 btn_long_fired = False
@@ -320,19 +300,15 @@ sim_handled = False
 while True:
     now_ms = utime.ticks_ms()
 
-    while e.any():
-        host, msg = e.irecv(0)
-        if msg:
-            print("[ESP-NOW RX]", msg)
-            try:
-                cmd_pkt = ujson.loads(msg)
-                if cmd_pkt.get("cmd") == "RESET":
-                    pending_reset = True
-                    if host and hub_mac is None:
-                        hub_mac = host
-                        ensure_peer(hub_mac)
-            except Exception:
-                pass
+    if in_reset.value() == 1:
+        if reset_high_ms == 0:
+            reset_high_ms = now_ms
+        elif (not reset_fired) and utime.ticks_diff(now_ms, reset_high_ms) >= 60:
+            reset_fired = True
+            pending_reset = True
+    else:
+        reset_high_ms = 0
+        reset_fired = False
 
     if pending_reset:
         pending_reset = False
@@ -349,7 +325,10 @@ while True:
         last_pre_sec = -1
         ema_mov = float(last_mov_e)
         prev_sent_state = state
-        send_espnow_event("RESET_OK", last_eff_dist, last_mov_e, last_still_e, "RESET_OK")
+        occ_now = (state != ST_EMPTY) and (state != ST_CALIBRATION)
+        if state != ST_CALIBRATION:
+            prev_occupied = occ_now
+        send_uart_event("RESET_OK", last_eff_dist, last_mov_e, last_still_e, "RESET_OK", None, occ_now)
         print("[RESET] Normal operation ({})".format(ST_NAMES[state]))
 
     trigger_btn = False
@@ -380,6 +359,7 @@ while True:
             last_calib_sec = -1
             alarm_reason = ""
             prev_sent_state = -1
+            prev_occupied = None
             print("[CALIBRATION] Recalibrating...")
     elif (not b_now) and btn_prev:
         if (not btn_long_fired) and utime.ticks_diff(now_ms, btn_down_ms) >= 40:
@@ -405,7 +385,8 @@ while True:
             print("[PRE_ALARM] Siren in {}s...".format(rem_pre))
         if state != prev_sent_state:
             prev_sent_state = state
-            send_espnow_event("PRE_ALARM", last_eff_dist, last_mov_e, last_still_e, alarm_reason, rem_pre)
+            prev_occupied = True
+            send_uart_event("PRE_ALARM", last_eff_dist, last_mov_e, last_still_e, alarm_reason, rem_pre, True)
         if utime.ticks_diff(now_ms, pre_alarm_start_ms) >= PRE_ALARM_DURATION_MS:
             state = ST_EMERGENCY
             print("[EMERGENCY -> HUB] {}".format(alarm_reason))
@@ -413,7 +394,8 @@ while True:
     if state == ST_EMERGENCY:
         if state != prev_sent_state:
             prev_sent_state = state
-            send_espnow_event("EMERGENCY", last_eff_dist, last_mov_e, last_still_e, alarm_reason, 0)
+            prev_occupied = True
+            send_uart_event("EMERGENCY", last_eff_dist, last_mov_e, last_still_e, alarm_reason, 0, True)
 
     if state not in (ST_PRE_ALARM, ST_EMERGENCY):
         prev_sent_state = state
@@ -553,7 +535,6 @@ while True:
         else:
             lost_target_start_ms = 0
             if data["moving_energy"] >= IMMOBILITY_MOV_MAX:
-                immobility_start_ms = now_ms
                 still_streak_ms = 0
                 recovery_accum_ms += dt_ms
                 if recovery_accum_ms >= RECOVERY_ACCUM_MS:
@@ -563,7 +544,7 @@ while True:
                     print("[RECOVERED] Motion detected -> Cancelled!")
             else:
                 still_streak_ms += dt_ms
-                if still_streak_ms >= 600:
+                if still_streak_ms >= 400:
                     recovery_accum_ms = 0
                 elapsed_i = utime.ticks_diff(now_ms, immobility_start_ms)
                 rem_immob = (IMMOBILITY_CONFIRM_MS - elapsed_i + 999) // 1000
@@ -579,6 +560,17 @@ while True:
                 state = ST_ACTIVE
                 last_motion_ms = now_ms
                 ema_mov = float(data["moving_energy"])
+
+    if state != ST_CALIBRATION and state not in (ST_PRE_ALARM, ST_EMERGENCY):
+        cur_occupied = (state != ST_EMPTY)
+        if cur_occupied != prev_occupied:
+            prev_occupied = cur_occupied
+            occ_state = "ACTIVE" if cur_occupied else "EMPTY"
+            send_uart_event(occ_state, eff_dist, data["moving_energy"], data["still_energy"], "", None, cur_occupied)
+            if cur_occupied:
+                print("[ROOM] Person IN ROOM -> Sent over UART")
+            else:
+                print("[ROOM] Room EMPTY -> Sent over UART")
 
     update_led(state, now_ms)
 

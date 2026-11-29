@@ -1,16 +1,28 @@
+import gc
 import utime
 import ujson
-import network
-import espnow
-from machine import Pin, PWM
+from machine import Pin, PWM, UART
 
-ESPNOW_CH         = 11
-PIN_BUZZER        = 3
-BUZZER_IS_PASSIVE = True
-BUZZER_ACTIVE_LOW = False
-PIN_BTN_EXT       = 4
-PIN_BTN_BOOT      = 9
-PIN_LED           = 8
+PIN_BUZZER          = 3
+BUZZER_IS_PASSIVE   = True
+BUZZER_ACTIVE_LOW   = False
+PIN_BTN_EXT         = 4
+PIN_BTN_BOOT        = 9
+PIN_LED             = 8
+
+PIN_LINK_RX         = 20
+PIN_LINK_RESET      = 21
+PIN_LINK_DUMMY_TX   = 10
+LINK_BAUD           = 9600
+
+# ==============================================================================
+# НАСТРОЙКИ ЗА WIFI И FIREBASE (ПОПЪЛНИ ТУК)
+# ==============================================================================
+WIFI_SSID           = "ИМЕ_НА_ТВОЯ_ХОТСПОТ"
+WIFI_PASSWORD       = "ПАРОЛА_НА_ТВОЯ_ХОТСПОТ"
+RTDB_URL            = "https://safehome-ac187-default-rtdb.europe-west1.firebasedatabase.app"
+FAMILY_ID           = "fam_01"
+# ==============================================================================
 
 IDLE_LEVEL = 1 if BUZZER_ACTIVE_LOW else 0
 ACT_LEVEL  = 0 if BUZZER_ACTIVE_LOW else 1
@@ -60,78 +72,122 @@ def play_confirm_beep():
 
 buzzer_off()
 
-try:
-    network.WLAN(network.AP_IF).active(False)
-except Exception:
-    pass
+USE_WIFI = bool(WIFI_SSID and WIFI_SSID != "ИМЕ_НА_ТВОЯ_ХОТСПОТ" and RTDB_URL)
+network = None
+sta = None
+urequests = None
+my_mac = "WIRED-HUB"
 
-sta = network.WLAN(network.STA_IF)
-sta.active(True)
-utime.sleep_ms(100)
-sta.disconnect()
-utime.sleep_ms(100)
-sta.config(channel=ESPNOW_CH)
-try:
-    sta.config(txpower=8.5)
-except Exception:
+def connect_wifi(timeout_ms=10000):
+    if not USE_WIFI or sta is None:
+        return False
+    if not sta.active():
+        sta.active(True)
+    if sta.isconnected() and sta.ifconfig()[0] != "0.0.0.0":
+        return True
     try:
-        sta.config(txpower=8)
-    except Exception:
-        pass
-try:
-    sta.config(pm=sta.PM_NONE)
-except Exception:
-    pass
+        sta.connect(WIFI_SSID, WIFI_PASSWORD)
+        start = utime.ticks_ms()
+        while (not sta.isconnected()) or sta.ifconfig()[0] == "0.0.0.0":
+            if utime.ticks_diff(utime.ticks_ms(), start) >= timeout_ms:
+                print("[WIFI] Connection timeout!")
+                return False
+            utime.sleep_ms(200)
+        print("[WIFI] Connected! IP:", sta.ifconfig()[0])
+        return True
+    except Exception as ex:
+        print("[WIFI ERR]", ex)
+        return False
 
-e = espnow.ESPNow()
-e.active(True)
-BROADCAST_MAC = b"\xff\xff\xff\xff\xff\xff"
-
-def ensure_peer(mac_bytes):
+if USE_WIFI:
+    gc.collect()
     try:
-        e.add_peer(mac_bytes)
-    except OSError:
-        pass
+        import network as _net
+        import urequests as _ureq
+        network = _net
+        urequests = _ureq
+        sta = network.WLAN(network.STA_IF)
+        sta.active(True)
+        my_mac = ":".join("{:02X}".format(b) for b in sta.config("mac"))
+        connect_wifi(10000)
+    except Exception as ex:
+        print("[WIFI INIT ERR]", ex)
+        sta = None
+
+print("MAIN ESP (HUB) | WIRED UART + RTDB | MAC:{}".format(my_mac))
+
+def http_send(method, url, body_dict):
+    gc.collect()
+    data_str = ujson.dumps(body_dict)
+    hdrs = {"Content-Type": "application/json"}
+    resp = None
     try:
-        e.mod_peer(mac_bytes, channel=0)
-    except Exception:
-        pass
-
-ensure_peer(BROADCAST_MAC)
-known_peers = set()
-
-def send_reset_cmd():
-    payload = ujson.dumps({"cmd": "RESET"})
-    sent_ok = False
-    for t_mac in known_peers:
         try:
-            if e.send(t_mac, payload):
-                sent_ok = True
-        except Exception as ex:
-            print("[TX ERR]", ex)
-    if not sent_ok:
-        try:
-            e.send(BROADCAST_MAC, payload)
-        except Exception as ex:
-            print("[TX BCAST ERR]", ex)
+            resp = urequests.request(method, url, data=data_str, headers=hdrs, timeout=4)
+        except TypeError:
+            resp = urequests.request(method, url, data=data_str, headers=hdrs)
+        print("[FIREBASE]", method, resp.status_code)
+        return resp.status_code
+    except Exception as ex:
+        err_code = ex.args[0] if ex.args else ex
+        print("[FIREBASE ERR]", err_code)
+        return 0
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        gc.collect()
 
-my_mac = ":".join("{:02X}".format(b) for b in sta.config("mac"))
-print("MAIN ESP (HUB) | CH:{} | MAC:{}".format(sta.config("channel"), my_mac))
+def send_firebase_event(status, room="BEDROOM", occupied=False, dist=0, still=0, reason=""):
+    if not USE_WIFI or urequests is None or sta is None:
+        return
+    if (not sta.isconnected()) or sta.ifconfig()[0] == "0.0.0.0":
+        if not connect_wifi(timeout_ms=3500):
+            return
 
-led      = Pin(PIN_LED, Pin.OUT, value=1)
-btn_ext  = Pin(PIN_BTN_EXT, Pin.IN, Pin.PULL_UP)
-btn_boot = Pin(PIN_BTN_BOOT, Pin.IN, Pin.PULL_UP)
+    base = RTDB_URL.strip().rstrip("/")
+    if FAMILY_ID.strip():
+        base += "/families/" + FAMILY_ID.strip()
+    
+    body = {
+        "room": room,
+        "status": status,
+        "occupied": bool(occupied),
+        "dist": int(dist),
+        "still": int(still),
+        "reason": reason,
+        "ts_ms": utime.ticks_ms()
+    }
+    
+    http_send("PATCH", "{}/rooms/{}.json".format(base, room), body)
+    if status in ("EMERGENCY", "OK"):
+        http_send("POST", "{}/events.json".format(base), body)
+
+led       = Pin(PIN_LED, Pin.OUT, value=1)
+btn_ext   = Pin(PIN_BTN_EXT, Pin.IN, Pin.PULL_UP)
+btn_boot  = Pin(PIN_BTN_BOOT, Pin.IN, Pin.PULL_UP)
+out_reset = Pin(PIN_LINK_RESET, Pin.OUT, value=0)
+uart_link = UART(1, baudrate=LINK_BAUD, tx=PIN_LINK_DUMMY_TX, rx=PIN_LINK_RX, rxbuf=1024)
 
 def set_led(on):
     led.value(0 if on else 1)
 
 rooms = {}
-pending_reset_rooms = {}
-last_reset_tx_ms = 0
+emergency_sent_rooms = set()
+link_buf = b""
+
+reset_pulse_end = 0
+reset_wait_end  = 0
+waiting_reset   = False
+
 boot_down_ms = 0
 boot_handled = False
 ext_down_ms  = 0
 ext_handled  = False
+
+gc.collect()
 
 try:
     while True:
@@ -164,67 +220,104 @@ try:
                 rooms[rname]["reason"] = ""
                 rooms[rname]["pre_end_ms"] = 0
                 rooms[rname]["last_sec"] = -1
-                pending_reset_rooms[rname] = utime.ticks_add(now_ms, 8000)
-            send_reset_cmd()
-            last_reset_tx_ms = now_ms
+            out_reset.value(1)
+            reset_pulse_end = utime.ticks_add(now_ms, 200)
+            reset_wait_end  = utime.ticks_add(now_ms, 2500)
+            waiting_reset   = True
             play_confirm_beep()
-            if pending_reset_rooms:
-                print("[RESET] Button pressed! Waiting for radar confirmation...")
-            else:
-                print("[RESET] Button pressed! Sent broadcast RESET.")
+            print("[RESET] Button pressed! Sent UART RESET pulse...")
 
-        if pending_reset_rooms:
-            expired = []
-            for rname, exp_ms in pending_reset_rooms.items():
-                if utime.ticks_diff(exp_ms, now_ms) <= 0:
-                    expired.append(rname)
-            for rname in expired:
-                del pending_reset_rooms[rname]
-                print("[WARN] {} did not confirm RESET!".format(rname))
-            if pending_reset_rooms and utime.ticks_diff(now_ms, last_reset_tx_ms) >= 300:
-                send_reset_cmd()
-                last_reset_tx_ms = now_ms
+        if reset_pulse_end != 0 and utime.ticks_diff(now_ms, reset_pulse_end) >= 0:
+            out_reset.value(0)
+            reset_pulse_end = 0
 
-        while e.any():
-            host, msg = e.irecv(0)
-            if not msg:
-                continue
-            if host and host not in known_peers:
-                ensure_peer(host)
-                known_peers.add(host)
-            try:
-                pkt     = ujson.loads(msg)
-                room    = pkt.get("room", "UNKNOWN")
-                st      = pkt.get("st", "?")
-                dist    = pkt.get("dist", 0)
-                still   = pkt.get("still", 0)
-                reason  = pkt.get("reason", "")
-                rem_sec = pkt.get("rem_sec", None)
+        if waiting_reset and utime.ticks_diff(now_ms, reset_wait_end) >= 0:
+            waiting_reset = False
+            print("[WARN] Radar did not confirm RESET over UART!")
 
-                if st == "RESET_OK":
-                    if room in pending_reset_rooms:
-                        del pending_reset_rooms[room]
-                    rooms[room] = {"st": "OK", "reason": "", "pre_end_ms": 0, "last_sec": -1}
-                    print("[OK] {} confirmed and resumed normal operation!".format(room))
-                    continue
+        n = uart_link.any()
+        if n:
+            chunk = uart_link.read(n)
+            if chunk:
+                link_buf += chunk
+                if len(link_buf) > 2048:
+                    link_buf = link_buf[-512:]
+                while b"\n" in link_buf:
+                    line, link_buf = link_buf.split(b"\n", 1)
+                    line = line.strip()
+                    if not line.startswith(b"{"):
+                        continue
+                    try:
+                        pkt     = ujson.loads(line)
+                        room    = pkt.get("room", "UNKNOWN")
+                        st      = pkt.get("st", "?")
+                        dist    = pkt.get("dist", 0)
+                        still   = pkt.get("still", 0)
+                        reason  = pkt.get("reason", "")
+                        rem_sec = pkt.get("rem_sec", None)
+                        occ     = bool(pkt.get("occupied", st != "EMPTY"))
 
-                if room in pending_reset_rooms:
-                    continue
+                        if st == "RESET_OK":
+                            waiting_reset = False
+                            rooms[room] = {
+                                "st": "ACTIVE" if occ else "EMPTY",
+                                "occupied": occ,
+                                "reason": "",
+                                "pre_end_ms": 0,
+                                "last_sec": -1
+                            }
+                            print("[OK] {} confirmed! (occupied={})".format(room, occ))
+                            if room in emergency_sent_rooms:
+                                emergency_sent_rooms.remove(room)
+                                send_firebase_event("OK", room=room, occupied=occ, reason="Reset confirmed")
+                            continue
 
-                if st == "PRE_ALARM":
-                    sec_val = int(rem_sec) if rem_sec is not None else 5
-                    rooms[room] = {
-                        "st": "PRE_ALARM",
-                        "reason": reason,
-                        "pre_end_ms": utime.ticks_add(now_ms, sec_val * 1000),
-                        "last_sec": sec_val
-                    }
-                    print("[PRE_ALARM {}] Siren in {}s... ({})".format(room, sec_val, reason))
-                elif st == "EMERGENCY":
-                    rooms[room] = {"st": "EMERGENCY", "reason": reason, "pre_end_ms": 0, "last_sec": -1}
-                    print("[EMERGENCY {}] ALARM: {} (dist={}cm still={})".format(room, reason, dist, still))
-            except Exception:
-                print("[RX RAW]", msg)
+                        if waiting_reset and st in ("PRE_ALARM", "EMERGENCY"):
+                            continue
+
+                        prev_info = rooms.get(room, {})
+                        prev_st   = prev_info.get("st", "")
+                        prev_occ  = prev_info.get("occupied", None)
+
+                        if st in ("ACTIVE", "BED_ZONE", "EMPTY"):
+                            rooms[room] = {
+                                "st": st,
+                                "occupied": occ,
+                                "reason": "",
+                                "pre_end_ms": 0,
+                                "last_sec": -1
+                            }
+                            if prev_occ != occ:
+                                if occ:
+                                    print("[ROOM {}] Person IN ROOM (dist={}cm)".format(room, dist))
+                                    send_firebase_event("OCCUPIED", room=room, occupied=True, dist=dist)
+                                else:
+                                    print("[ROOM {}] Room is EMPTY".format(room))
+                                    send_firebase_event("EMPTY", room=room, occupied=False, dist=0)
+                        elif st == "PRE_ALARM":
+                            sec_val = int(rem_sec) if rem_sec is not None else 5
+                            rooms[room] = {
+                                "st": "PRE_ALARM",
+                                "occupied": True,
+                                "reason": reason,
+                                "pre_end_ms": utime.ticks_add(now_ms, sec_val * 1000),
+                                "last_sec": sec_val
+                            }
+                            print("[PRE_ALARM {}] Siren in {}s... ({})".format(room, sec_val, reason))
+                        elif st == "EMERGENCY":
+                            rooms[room] = {
+                                "st": "EMERGENCY",
+                                "occupied": True,
+                                "reason": reason,
+                                "pre_end_ms": 0,
+                                "last_sec": -1
+                            }
+                            print("[EMERGENCY {}] ALARM: {} (dist={}cm still={})".format(room, reason, dist, still))
+                            if prev_st != "EMERGENCY" and room not in emergency_sent_rooms:
+                                emergency_sent_rooms.add(room)
+                                send_firebase_event("EMERGENCY", room=room, occupied=True, dist=dist, still=still, reason=reason)
+                    except Exception:
+                        pass
 
         for rname, info in rooms.items():
             if info["st"] == "PRE_ALARM" and info["pre_end_ms"] != 0:
@@ -235,6 +328,7 @@ try:
 
         any_emergency = any(r["st"] == "EMERGENCY" for r in rooms.values())
         any_pre_alarm = any(r["st"] == "PRE_ALARM" for r in rooms.values())
+        any_occupied  = any(r.get("occupied", False) for r in rooms.values())
 
         if any_emergency:
             tone = 2500 if ((now_ms // 200) % 2) == 0 else 3200
@@ -243,11 +337,15 @@ try:
         elif any_pre_alarm:
             buzzer_off()
             set_led(((now_ms // 250) % 2) == 0)
+        elif any_occupied:
+            buzzer_off()
+            set_led(((now_ms // 1000) % 2) == 0)
         else:
             buzzer_off()
             set_led(False)
 
         utime.sleep_ms(20)
 finally:
+    out_reset.value(0)
     buzzer_off()
     set_led(False)
