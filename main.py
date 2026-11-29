@@ -218,7 +218,7 @@ app = FastAPI(title="SafeHome API")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -334,7 +334,11 @@ def get_family_state(
                 "id": str(e.id),
                 "date_time": e.created_at,
                 "place": e.place,
+                "member_name": e.member_name,
                 "watch_source": e.watch_source,
+                "lat": e.lat,
+                "lon": e.lon,
+                "active": e.active,
             }
             for e in events
         ],
@@ -416,7 +420,6 @@ def update_room_state(
 def create_fall_event(
     family_id: str,
     req: FallEventCreateRequest,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     ensure_family_initialized(db, family_id)
@@ -468,8 +471,6 @@ def acknowledge_emergency(
 
     db.commit()
     return {"status": "ok"}
-
-
 
 
 if __name__ == "__main__":
