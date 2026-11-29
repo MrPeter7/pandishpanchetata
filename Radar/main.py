@@ -574,7 +574,7 @@ while True:
 
     update_led(state, now_ms)
 
-    if utime.ticks_diff(now_ms, last_log_ms) >= 1500 and state not in (ST_CALIBRATION, ST_IMPACT_DETECTED, ST_IMMOBILITY_CHECK, ST_PRE_ALARM):
+    if utime.ticks_diff(now_ms, last_log_ms) >= 1500 and state not in (ST_CALIBRATION, ST_MIPACT_DETECTED, ST_IMMOBILITY_CHECK, ST_PRE_ALARM):
         last_log_ms = now_ms
         print("[{} | {}] dist={}cm mov={} still={}".format(
             ROOM_NAME, ST_NAMES[state], eff_dist, data["moving_energy"], data["still_energy"]))

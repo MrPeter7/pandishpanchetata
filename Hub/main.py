@@ -15,11 +15,9 @@ PIN_LINK_RESET      = 21
 PIN_LINK_DUMMY_TX   = 10
 LINK_BAUD           = 9600
 
-WIFI_SSID           = "Пепи A34"
-WIFI_PASSWORD       = "12345qwery"
-
-# Линкът към твоя FastAPI сървър (Pinggy HTTPS или локалното IP на компютъра, напр. "http://192.168.1.50:8000")
-API_BASE_URL        = "https://jhpls-2a01-5a8-553-4d9d-5024-825e-be04-f955.free.pinggy.net"
+WIFI_SSID           = "Semeistvo?"
+WIFI_PASSWORD       = "876543219"
+API_BASE_URL        = "http://10.59.84.170:8000"
 FAMILY_ID           = "fam_01"
 
 ROOM_NAMES = {
@@ -76,19 +74,24 @@ def play_confirm_beep():
 
 buzzer_off()
 
-USE_WIFI = bool(WIFI_SSID and WIFI_SSID != "YOUR_WIFI_SSID" and API_BASE_URL)
+USE_WIFI = bool(WIFI_SSID and API_BASE_URL)
 sta = None
 urequests = None
 my_mac = "WIRED-HUB"
 
-def connect_wifi(timeout_ms=5000):
+def connect_wifi(timeout_ms=8000):
     if not USE_WIFI or sta is None:
         return False
-    if not sta.active():
-        sta.active(True)
     if sta.isconnected():
         return True
     try:
+        sta.active(False)
+        utime.sleep_ms(200)
+        sta.active(True)
+        try:
+            sta.config(txpower=8.5)
+        except Exception:
+            pass
         sta.connect(WIFI_SSID, WIFI_PASSWORD)
         start = utime.ticks_ms()
         while not sta.isconnected():
@@ -103,7 +106,6 @@ def connect_wifi(timeout_ms=5000):
 
 if USE_WIFI:
     gc.collect()
-    print("[MEM] Free RAM before WiFi:", gc.mem_free())
     try:
         import network
         import urequests as _ureq
@@ -111,13 +113,12 @@ if USE_WIFI:
         sta = network.WLAN(network.STA_IF)
         sta.active(True)
         my_mac = ":".join("{:02X}".format(b) for b in sta.config("mac"))
-        connect_wifi(5000)
-        print("[MEM] Free RAM after WiFi:", gc.mem_free())
+        connect_wifi(8000)
     except Exception as ex:
         print("[WIFI INIT ERR]", ex)
         sta = None
 
-print("MAIN ESP (HUB) | UART + FASTAPI SQL | MAC:{}".format(my_mac))
+print("MAIN ESP (HUB) | UART + FASTAPI | MAC:{}".format(my_mac))
 
 def http_send(method, url, body_dict):
     gc.collect()
@@ -132,7 +133,7 @@ def http_send(method, url, body_dict):
         print("[API]", method, url, "->", resp.status_code)
         return resp.status_code
     except Exception as ex:
-        print("[API ERR]", ex, "| Free RAM:", gc.mem_free())
+        print("[API ERR]", ex)
         return 0
     finally:
         if resp is not None:
@@ -146,21 +147,19 @@ def send_api_event(status, room="BEDROOM", occupied=False, dist=0, still=0, reas
     if not USE_WIFI or urequests is None or sta is None:
         return
     if not sta.isconnected():
-        if not connect_wifi(timeout_ms=2500):
+        if not connect_wifi(timeout_ms=4000):
             return
 
     base = API_BASE_URL.rstrip("/")
     room_code = str(room).upper()
     place = ROOM_NAMES.get(room_code, str(room))
 
-    # 1. Обновяваме заетостта на стаята в SQL
     http_send(
         "POST",
         "{}/families/{}/rooms/{}".format(base, FAMILY_ID, room_code),
         {"occupied": bool(occupied)}
     )
 
-    # 2. При падане -> създаваме ново събитие и активираме тревогата
     if status == "EMERGENCY":
         http_send(
             "POST",
@@ -173,7 +172,6 @@ def send_api_event(status, room="BEDROOM", occupied=False, dist=0, still=0, reas
                 "watch_source": False
             }
         )
-    # 3. При Reset от бутона на ESP32 -> отменяме тревогата в SQL
     elif status == "OK":
         http_send(
             "POST",
@@ -282,7 +280,7 @@ try:
                                 "pre_end_ms": 0,
                                 "last_sec": -1
                             }
-                            print("[OK] {} confirmed and resumed normal operation! (occupied={})".format(room, occ))
+                            print("[OK] {} confirmed! (occupied={})".format(room, occ))
                             if room in emergency_sent_rooms:
                                 emergency_sent_rooms.remove(room)
                                 send_api_event("OK", room=room, occupied=occ, reason="Reset confirmed")
