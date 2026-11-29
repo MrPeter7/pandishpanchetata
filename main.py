@@ -349,7 +349,6 @@ def get_family_state(
 def update_member_location(
     family_id: str,
     req: MemberLocationRequest,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     ensure_family_initialized(db, family_id)
@@ -452,7 +451,6 @@ def create_fall_event(
 def acknowledge_emergency(
     family_id: str,
     req: AcknowledgeRequest,
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     ensure_family_initialized(db, family_id)

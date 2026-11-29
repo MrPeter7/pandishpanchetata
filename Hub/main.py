@@ -15,14 +15,18 @@ PIN_LINK_RESET      = 21
 PIN_LINK_DUMMY_TX   = 10
 LINK_BAUD           = 9600
 
-# ==============================================================================
-# НАСТРОЙКИ ЗА WIFI И FIREBASE (ПОПЪЛНИ ТУК)
-# ==============================================================================
-WIFI_SSID           = "ИМЕ_НА_ТВОЯ_ХОТСПОТ"
-WIFI_PASSWORD       = "ПАРОЛА_НА_ТВОЯ_ХОТСПОТ"
-RTDB_URL            = "https://safehome-ac187-default-rtdb.europe-west1.firebasedatabase.app"
+WIFI_SSID           = "Пепи A34"
+WIFI_PASSWORD       = "12345qwery"
+
+# Линкът към твоя FastAPI сървър (Pinggy HTTPS или локалното IP на компютъра, напр. "http://192.168.1.50:8000")
+API_BASE_URL        = "https://fnlzk-2a01-5a8-553-4d9d-5024-825e-be04-f955.free.pinggy.net"
 FAMILY_ID           = "fam_01"
-# ==============================================================================
+
+ROOM_NAMES = {
+    "HALL": "Хол",
+    "BEDROOM": "Спалня",
+    "BATHROOM": "Баня",
+}
 
 IDLE_LEVEL = 1 if BUZZER_ACTIVE_LOW else 0
 ACT_LEVEL  = 0 if BUZZER_ACTIVE_LOW else 1
@@ -72,27 +76,25 @@ def play_confirm_beep():
 
 buzzer_off()
 
-USE_WIFI = bool(WIFI_SSID and WIFI_SSID != "ИМЕ_НА_ТВОЯ_ХОТСПОТ" and RTDB_URL)
-network = None
+USE_WIFI = bool(WIFI_SSID and WIFI_SSID != "YOUR_WIFI_SSID" and API_BASE_URL)
 sta = None
 urequests = None
 my_mac = "WIRED-HUB"
 
-def connect_wifi(timeout_ms=10000):
+def connect_wifi(timeout_ms=5000):
     if not USE_WIFI or sta is None:
         return False
     if not sta.active():
         sta.active(True)
-    if sta.isconnected() and sta.ifconfig()[0] != "0.0.0.0":
+    if sta.isconnected():
         return True
     try:
         sta.connect(WIFI_SSID, WIFI_PASSWORD)
         start = utime.ticks_ms()
-        while (not sta.isconnected()) or sta.ifconfig()[0] == "0.0.0.0":
+        while not sta.isconnected():
             if utime.ticks_diff(utime.ticks_ms(), start) >= timeout_ms:
-                print("[WIFI] Connection timeout!")
                 return False
-            utime.sleep_ms(200)
+            utime.sleep_ms(100)
         print("[WIFI] Connected! IP:", sta.ifconfig()[0])
         return True
     except Exception as ex:
@@ -101,36 +103,36 @@ def connect_wifi(timeout_ms=10000):
 
 if USE_WIFI:
     gc.collect()
+    print("[MEM] Free RAM before WiFi:", gc.mem_free())
     try:
-        import network as _net
+        import network
         import urequests as _ureq
-        network = _net
         urequests = _ureq
         sta = network.WLAN(network.STA_IF)
         sta.active(True)
         my_mac = ":".join("{:02X}".format(b) for b in sta.config("mac"))
-        connect_wifi(10000)
+        connect_wifi(5000)
+        print("[MEM] Free RAM after WiFi:", gc.mem_free())
     except Exception as ex:
         print("[WIFI INIT ERR]", ex)
         sta = None
 
-print("MAIN ESP (HUB) | WIRED UART + RTDB | MAC:{}".format(my_mac))
+print("MAIN ESP (HUB) | UART + FASTAPI SQL | MAC:{}".format(my_mac))
 
 def http_send(method, url, body_dict):
     gc.collect()
-    data_str = ujson.dumps(body_dict)
-    hdrs = {"Content-Type": "application/json"}
     resp = None
     try:
+        data_bytes = ujson.dumps(body_dict).encode("utf-8")
+        hdrs = {"Content-Type": "application/json; charset=utf-8"}
         try:
-            resp = urequests.request(method, url, data=data_str, headers=hdrs, timeout=4)
+            resp = urequests.request(method, url, data=data_bytes, headers=hdrs, timeout=4)
         except TypeError:
-            resp = urequests.request(method, url, data=data_str, headers=hdrs)
-        print("[FIREBASE]", method, resp.status_code)
+            resp = urequests.request(method, url, data=data_bytes, headers=hdrs)
+        print("[API]", method, url, "->", resp.status_code)
         return resp.status_code
     except Exception as ex:
-        err_code = ex.args[0] if ex.args else ex
-        print("[FIREBASE ERR]", err_code)
+        print("[API ERR]", ex, "| Free RAM:", gc.mem_free())
         return 0
     finally:
         if resp is not None:
@@ -140,30 +142,44 @@ def http_send(method, url, body_dict):
                 pass
         gc.collect()
 
-def send_firebase_event(status, room="BEDROOM", occupied=False, dist=0, still=0, reason=""):
+def send_api_event(status, room="BEDROOM", occupied=False, dist=0, still=0, reason=""):
     if not USE_WIFI or urequests is None or sta is None:
         return
-    if (not sta.isconnected()) or sta.ifconfig()[0] == "0.0.0.0":
-        if not connect_wifi(timeout_ms=3500):
+    if not sta.isconnected():
+        if not connect_wifi(timeout_ms=2500):
             return
 
-    base = RTDB_URL.strip().rstrip("/")
-    if FAMILY_ID.strip():
-        base += "/families/" + FAMILY_ID.strip()
-    
-    body = {
-        "room": room,
-        "status": status,
-        "occupied": bool(occupied),
-        "dist": int(dist),
-        "still": int(still),
-        "reason": reason,
-        "ts_ms": utime.ticks_ms()
-    }
-    
-    http_send("PATCH", "{}/rooms/{}.json".format(base, room), body)
-    if status in ("EMERGENCY", "OK"):
-        http_send("POST", "{}/events.json".format(base), body)
+    base = API_BASE_URL.rstrip("/")
+    room_code = str(room).upper()
+    place = ROOM_NAMES.get(room_code, str(room))
+
+    # 1. Обновяваме заетостта на стаята в SQL
+    http_send(
+        "POST",
+        "{}/families/{}/rooms/{}".format(base, FAMILY_ID, room_code),
+        {"occupied": bool(occupied)}
+    )
+
+    # 2. При падане -> създаваме ново събитие и активираме тревогата
+    if status == "EMERGENCY":
+        http_send(
+            "POST",
+            "{}/families/{}/events".format(base, FAMILY_ID),
+            {
+                "room_code": room_code,
+                "place": place,
+                "member_name": "Домашни сензори",
+                "reason": str(reason) if reason else "FALL",
+                "watch_source": False
+            }
+        )
+    # 3. При Reset от бутона на ESP32 -> отменяме тревогата в SQL
+    elif status == "OK":
+        http_send(
+            "POST",
+            "{}/families/{}/acknowledge".format(base, FAMILY_ID),
+            {"member_id": "esp32_hub"}
+        )
 
 led       = Pin(PIN_LED, Pin.OUT, value=1)
 btn_ext   = Pin(PIN_BTN_EXT, Pin.IN, Pin.PULL_UP)
@@ -266,10 +282,10 @@ try:
                                 "pre_end_ms": 0,
                                 "last_sec": -1
                             }
-                            print("[OK] {} confirmed! (occupied={})".format(room, occ))
+                            print("[OK] {} confirmed and resumed normal operation! (occupied={})".format(room, occ))
                             if room in emergency_sent_rooms:
                                 emergency_sent_rooms.remove(room)
-                                send_firebase_event("OK", room=room, occupied=occ, reason="Reset confirmed")
+                                send_api_event("OK", room=room, occupied=occ, reason="Reset confirmed")
                             continue
 
                         if waiting_reset and st in ("PRE_ALARM", "EMERGENCY"):
@@ -290,10 +306,10 @@ try:
                             if prev_occ != occ:
                                 if occ:
                                     print("[ROOM {}] Person IN ROOM (dist={}cm)".format(room, dist))
-                                    send_firebase_event("OCCUPIED", room=room, occupied=True, dist=dist)
+                                    send_api_event("OCCUPIED", room=room, occupied=True, dist=dist)
                                 else:
                                     print("[ROOM {}] Room is EMPTY".format(room))
-                                    send_firebase_event("EMPTY", room=room, occupied=False, dist=0)
+                                    send_api_event("EMPTY", room=room, occupied=False, dist=0)
                         elif st == "PRE_ALARM":
                             sec_val = int(rem_sec) if rem_sec is not None else 5
                             rooms[room] = {
@@ -304,6 +320,8 @@ try:
                                 "last_sec": sec_val
                             }
                             print("[PRE_ALARM {}] Siren in {}s... ({})".format(room, sec_val, reason))
+                            if prev_st != "PRE_ALARM":
+                                send_api_event("PRE_ALARM", room=room, occupied=True, dist=dist, still=still, reason=reason)
                         elif st == "EMERGENCY":
                             rooms[room] = {
                                 "st": "EMERGENCY",
@@ -315,7 +333,7 @@ try:
                             print("[EMERGENCY {}] ALARM: {} (dist={}cm still={})".format(room, reason, dist, still))
                             if prev_st != "EMERGENCY" and room not in emergency_sent_rooms:
                                 emergency_sent_rooms.add(room)
-                                send_firebase_event("EMERGENCY", room=room, occupied=True, dist=dist, still=still, reason=reason)
+                                send_api_event("EMERGENCY", room=room, occupied=True, dist=dist, still=still, reason=reason)
                     except Exception:
                         pass
 
