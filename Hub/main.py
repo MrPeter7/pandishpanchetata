@@ -19,7 +19,7 @@ WIFI_SSID           = "Пепи A34"
 WIFI_PASSWORD       = "12345qwery"
 
 # Линкът към твоя FastAPI сървър (Pinggy HTTPS или локалното IP на компютъра, напр. "http://192.168.1.50:8000")
-API_BASE_URL        = "https://fnlzk-2a01-5a8-553-4d9d-5024-825e-be04-f955.free.pinggy.net"
+API_BASE_URL        = "https://jhpls-2a01-5a8-553-4d9d-5024-825e-be04-f955.free.pinggy.net"
 FAMILY_ID           = "fam_01"
 
 ROOM_NAMES = {
